@@ -1,0 +1,150 @@
+# Makes the installers. A tag such as v1.0.0 also prepares a release with them, as a
+# draft to check and publish by hand. Started by hand, it only keeps them for a while
+# in the page of the run.
+name: Release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Not the latest: the program needs a system at least as new as this one.
+          - os: ubuntu-22.04
+            formats: deb,appimage
+          - os: windows-latest
+            formats: nsis
+          - os: macos-latest
+            formats: dmg
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag is the version
+        if: github.ref_type == 'tag'
+        run: |
+          version=$(cargo pkgid | sed 's/.*[#@]//')
+          [ "v$version" = "$GITHUB_REF_NAME" ] || {
+            echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has $version"
+            exit 1
+          }
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev libudev-dev libclang-dev
+      - run: rustup toolchain install stable --profile minimal
+      - run: cargo test --workspace --locked
+      - name: Build
+        if: runner.os != 'macOS'
+        run: cargo build --release --locked
+      - name: Build for both kinds of Mac
+        if: runner.os == 'macOS'
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+        run: |
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo build --release --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
+          # Both in one, where cargo-packager looks for it.
+          mkdir -p target/release
+          lipo -create -output target/release/conchiglia \
+            target/{aarch64,x86_64}-apple-darwin/release/conchiglia
+      - run: cargo install cargo-packager --version 0.11.8 --locked
+      # Version 0.11.8 lets only the owner run this file, which AppImages do not accept.
+      # It keeps the one it finds. Not needed from the next version:
+      # https://github.com/crabnebula-dev/cargo-packager/issues/492
+      - name: Prepare what starts the AppImage
+        if: runner.os == 'Linux'
+        run: |
+          file=~/.cache/.cargo-packager/AppImage/AppRun-x86_64
+          curl -fsSL --create-dirs -o "$file" \
+            https://github.com/tauri-apps/binary-releases/releases/download/apprun-old/AppRun-x86_64
+          chmod 755 "$file"
+      - name: Package
+        run: |
+          cargo packager --release --formats ${{ matrix.formats }} --out-dir target/packages
+          mkdir dist
+          # Without the version, so that the links to the latest release never change.
+          name() {
+            for file in target/packages/*"$1"; do cp "$file" "dist/$2"; done
+          }
+          case $RUNNER_OS in
+            Linux)
+              name .deb conchiglia-linux-x64.deb
+              name .AppImage conchiglia-linux-x64.AppImage
+              ;;
+            Windows) name -setup.exe conchiglia-windows-x64-setup.exe ;;
+            macOS) name .dmg conchiglia-macos-universal.dmg ;;
+          esac
+          ls -l dist
+      # As src/update.rs does. The program must find the uninstaller beside itself to know that
+      # it was installed, and a deleted shortcut must not come back.
+      - name: Update the installed program
+        if: runner.os == 'Windows'
+        env:
+          MSYS_NO_PATHCONV: 1
+        run: |
+          setup=dist/conchiglia-windows-x64-setup.exe
+          folder=$(cygpath "$LOCALAPPDATA")/Conchiglia
+          shortcut=$(cygpath "$USERPROFILE")/Desktop/Conchiglia.lnk
+          "$setup" /S
+          ls -l "$folder"
+          test -f "$folder/uninstall.exe"
+          rm -f "$shortcut"
+          echo "an old version" > "$folder/conchiglia.exe"
+          "$setup" /P /R /NS
+          cmp "$folder/conchiglia.exe" target/release/conchiglia.exe
+          test ! -e "$shortcut"
+      - name: Get an update ready for the AppImage
+        if: runner.os == 'Linux'
+        run: |
+          # All but the first are on any computer with a desktop.
+          sudo apt-get install -y libfuse2 libegl1 libgl1 libgl1-mesa-dri libxcursor1 libxi6 \
+            libxkbcommon-x11-0 xvfb
+          mkdir -p trial/feed
+          cp dist/conchiglia-linux-x64.AppImage trial/
+          echo "a new version" > trial/feed/new
+          jq -n --arg digest "sha256:$(sha256sum < trial/feed/new | cut -d ' ' -f 1)" \
+            --argjson size "$(stat -c %s trial/feed/new)" '{tag_name: "v99.0.0", assets: [{
+              name: "conchiglia-linux-x64.AppImage", size: $size, digest: $digest,
+              browser_download_url: "http://127.0.0.1:8000/new"}]}' > trial/feed/latest.json
+          python3 -m http.server 8000 --bind 127.0.0.1 --directory trial/feed &
+          sleep 1
+          CONCHIGLIA_DATA_DIR=$PWD/trial/data LIBGL_ALWAYS_SOFTWARE=1 \
+            CONCHIGLIA_UPDATES=http://127.0.0.1:8000/latest.json \
+            timeout 20 xvfb-run -a trial/conchiglia-linux-x64.AppImage --debug || true
+          kill %1
+          cmp trial/feed/new trial/.conchiglia-linux-x64.AppImage.new
+      - uses: actions/upload-artifact@v7
+        with:
+          name: conchiglia-${{ runner.os }}
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Prepare the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          sha256sum -- * > SHA256SUMS
+          cat SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+            --title "Conchiglia ${GITHUB_REF_NAME#v}" -- *

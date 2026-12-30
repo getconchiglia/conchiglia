@@ -1,0 +1,6 @@
+/target
+.DS_Store
+# Never commit games, saves or downloaded art
+*.nds
+*.sav
+*.dsv

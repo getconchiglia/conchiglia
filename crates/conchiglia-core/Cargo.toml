@@ -1,0 +1,19 @@
+[package]
+name = "conchiglia-core"
+version = "1.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Shared library of Conchiglia: game files, saves and synchronization"
+
+[dependencies]
+crc32fast = "1.5.6"
+hmac = "0.13.0"
+log.workspace = true
+miniz_oxide = { version = "0.9.1", features = ["with-alloc"] }
+serde.workspace = true
+serde_json.workspace = true
+sha2 = "0.11.3"
+
+[dev-dependencies]
+tempfile.workspace = true
